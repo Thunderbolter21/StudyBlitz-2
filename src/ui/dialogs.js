@@ -55,8 +55,11 @@ export function confirmModal({ title, bodyText, confirmLabel = 'Delete', danger 
 }
 
 // Pick one option from a list. options: [{ value, label, group? }].
-// Resolves the chosen value or null.
-export function selectModal({ title, label = 'Choose', options, submitLabel = 'Move' }) {
+// Resolves the chosen value (string) or null when dismissed.
+// Pass `createLabel` to add a distinct "make a new one" button under the list
+// (used by the deck-save class picker). Clicking it resolves { create: true };
+// an empty list then shows just that button so a first class can be created.
+export function selectModal({ title, label = 'Choose', options, submitLabel = 'Move', createLabel = null }) {
   return new Promise((resolve) => {
     const groups = new Map();
     for (const opt of options) {
@@ -73,18 +76,33 @@ export function selectModal({ title, label = 'Choose', options, submitLabel = 'M
       })
       .join('');
 
+    const hasOptions = options.length > 0;
     const body = document.createElement('form');
     body.innerHTML = `
-      <label for="dlg-select">${esc(label)}</label>
-      <select id="dlg-select" style="margin-bottom:var(--space-4)">${optionsHtml}</select>
+      ${hasOptions
+        ? `<label for="dlg-select">${esc(label)}</label>
+           <select id="dlg-select" style="margin-bottom:var(--space-3)">${optionsHtml}</select>`
+        : createLabel
+          ? `<p class="auth-sub">You don't have any classes yet — create your first one:</p>`
+          : `<label for="dlg-select">${esc(label)}</label>
+             <select id="dlg-select" style="margin-bottom:var(--space-3)">${optionsHtml}</select>`}
+      ${createLabel
+        ? `<button type="button" class="btn-ghost" data-create
+                   style="width:100%;margin-bottom:var(--space-4)">${esc(createLabel)}</button>`
+        : '<div style="margin-bottom:var(--space-1)"></div>'}
       <div style="display:flex;gap:var(--space-2);justify-content:flex-end">
         <button type="button" class="btn-ghost" data-cancel>Cancel</button>
-        <button type="submit" class="btn-primary">${esc(submitLabel)}</button>
+        ${hasOptions ? `<button type="submit" class="btn-primary">${esc(submitLabel)}</button>` : ''}
       </div>`;
     const close = openModal({ title, body, onClose: () => resolve(null) });
     body.querySelector('[data-cancel]').onclick = () => close();
+    body.querySelector('[data-create]')?.addEventListener('click', () => {
+      resolve({ create: true });
+      close();
+    });
     body.onsubmit = (e) => {
       e.preventDefault();
+      if (!hasOptions) return;
       resolve(body.querySelector('#dlg-select').value);
       close();
     };
@@ -97,14 +115,23 @@ const CLASS_COLORS = [
 ];
 
 // Create/edit a class: name + color swatches. Resolves {name, color} or null.
-export function classFormModal({ title, name = '', color = CLASS_COLORS[1], submitLabel = 'Save' }) {
+// Pass `semesters` (an array) to also pick a semester; the dropdown is only
+// shown when there's more than one to choose from, otherwise `semesterId` is
+// used as-is. When `semesters` is given the result also carries `semesterId`.
+export function classFormModal({ title, name = '', color = CLASS_COLORS[1], submitLabel = 'Save', semesters = null, semesterId = null }) {
   return new Promise((resolve) => {
     let picked = color;
+    const showSemesterPicker = Array.isArray(semesters) && semesters.length > 1;
     const body = document.createElement('form');
     body.innerHTML = `
       <label for="dlg-cname">Class name</label>
       <input id="dlg-cname" type="text" value="${esc(name)}" required
              placeholder="e.g. Accounting 210" style="margin-bottom:var(--space-3)" />
+      ${showSemesterPicker ? `
+        <label for="dlg-csem">Semester</label>
+        <select id="dlg-csem" style="margin-bottom:var(--space-3)">
+          ${semesters.map((s) => `<option value="${esc(s.id)}"${s.id === semesterId ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}
+        </select>` : ''}
       <label>Color</label>
       <div class="swatch-row" role="radiogroup" aria-label="Class color">
         ${CLASS_COLORS.map((c) => `
@@ -134,7 +161,14 @@ export function classFormModal({ title, name = '', color = CLASS_COLORS[1], subm
       e.preventDefault();
       const value = input.value.trim();
       if (!value) return;
-      resolve({ name: value, color: picked });
+      const result = { name: value, color: picked };
+      // Only report a semester when the caller opted into semester picking,
+      // so existing callers keep getting exactly { name, color }.
+      if (Array.isArray(semesters)) {
+        const sel = body.querySelector('#dlg-csem');
+        result.semesterId = sel ? sel.value : semesterId;
+      }
+      resolve(result);
       close();
     };
   });

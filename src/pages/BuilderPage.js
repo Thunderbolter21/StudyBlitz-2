@@ -16,7 +16,8 @@ import {
 } from '../ai/extract-files.js';
 import { formatBytes } from '../engine/compress.js';
 import { openModal } from '../ui/modal.js';
-import { promptModal, confirmModal, selectModal } from '../ui/dialogs.js';
+import { promptModal, confirmModal, selectModal, classFormModal } from '../ui/dialogs.js';
+import { saveNewDeckWithClass, once } from './saveNewDeck.js';
 import { showToast } from '../ui/toast.js';
 
 const esc = (s) =>
@@ -314,7 +315,7 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
       <button class="btn-primary" id="b-save" style="width:100%;margin-top:var(--space-3)">
         💾 Save ${targetDeckId ? 'into deck' : 'deck'}
       </button>`;
-    el.querySelector('#b-save').onclick = () => saveDeck();
+    el.querySelector('#b-save').onclick = () => guardedSave();
   }
 
   async function saveDeck() {
@@ -322,43 +323,39 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
     const { deckName, instructions, notes } = lastInputs || collectInputs();
 
     let deckId = targetDeckId;
-    if (deckId) {
-      const ok = await confirmModal({
-        title: 'Replace questions?',
-        bodyText: `This replaces every question in this deck with the ${generated.length} new ones, on all devices.`,
-        confirmLabel: 'Replace', danger: false,
-      });
-      if (!ok) return;
-      await repos.questions.replaceForDeck(deckId, generated);
-      const deck = await repos.decks.get(deckId);
-      await repos.decks.update(deckId, {
-        generationInstructions: instructions,
-        generationNotes: notes,
-        generationCount: (deck.generationCount || 0) + 1,
-      });
-    } else {
-      // Choose a class (grouped by semester) for the new deck.
-      const semesters = await repos.semesters.list();
-      const options = [];
-      for (const s of semesters) {
-        for (const c of await repos.classes.listBySemester(s.id)) {
-          options.push({ value: c.id, label: c.name, group: s.name });
-        }
+    try {
+      if (deckId) {
+        const ok = await confirmModal({
+          title: 'Replace questions?',
+          bodyText: `This replaces every question in this deck with the ${generated.length} new ones, on all devices.`,
+          confirmLabel: 'Replace', danger: false,
+        });
+        if (!ok) return;
+        await repos.questions.replaceForDeck(deckId, generated);
+        const deck = await repos.decks.get(deckId);
+        await repos.decks.update(deckId, {
+          generationInstructions: instructions,
+          generationNotes: notes,
+          generationCount: (deck.generationCount || 0) + 1,
+        });
+      } else {
+        // Pick an existing class OR create a new one right here. On cancel —
+        // or if a write fails below — `generated` is left untouched so the
+        // user never loses their questions.
+        deckId = await saveNewDeckWithClass({
+          repos,
+          deckFields: {
+            name: deckName,
+            generationInstructions: instructions, generationNotes: notes, generationCount: 1,
+          },
+          questions: generated,
+          pickClass: pickClassForNewDeck,
+        });
+        if (!deckId) return; // cancelled in the picker — deck stays intact
       }
-      if (!options.length) {
-        showToast('Create a class on Home first, then save the deck.');
-        return;
-      }
-      const classId = await selectModal({
-        title: 'Save to class', label: 'Class', options, submitLabel: 'Save deck',
-      });
-      if (!classId) return;
-      const deck = await repos.decks.create({
-        classId, name: deckName,
-        generationInstructions: instructions, generationNotes: notes, generationCount: 1,
-      });
-      deckId = deck.id;
-      await repos.questions.createMany(deckId, generated);
+    } catch (err) {
+      showToast('⚠ ' + (err?.message || 'Could not save the deck — nothing was lost, try again.'));
+      return; // keep `generated` so the preview + Save button remain
     }
 
     showToast(`✓ ${generated.length} questions saved`);
@@ -371,6 +368,60 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
     generated = [];
     location.hash = 'home';
   }
+
+  // The class picker for a brand-new deck. Resolves an existing class id
+  // (string), a { newClass } request to create one, or null on cancel.
+  async function pickClassForNewDeck() {
+    const semesters = await repos.semesters.list();
+    const options = [];
+    for (const s of semesters) {
+      for (const c of await repos.classes.listBySemester(s.id)) {
+        options.push({ value: c.id, label: c.name, group: s.name });
+      }
+    }
+    const choice = await selectModal({
+      title: 'Save to class', label: 'Class', options,
+      submitLabel: 'Save deck', createLabel: '+ Create new class',
+    });
+    if (!choice) return null;              // cancelled
+    if (typeof choice === 'string') return choice; // picked an existing class
+
+    // ── Create a new class, then fall through to save the deck into it. ──
+    // Default to the current semester; offer a dropdown only when there's
+    // more than one active semester to choose between.
+    const active = semesters.filter((s) => !s.archivedAt);
+    const pickable = active.length ? active : semesters;
+    if (!pickable.length) { showToast('Create a semester on Home first.'); return null; }
+    const prefs = (await repos.settings.get()).preferences || {};
+    const defaultSem =
+      pickable.find((s) => s.id === prefs.currentSemesterId) || pickable[0];
+
+    const form = await classFormModal({
+      title: 'New class', submitLabel: 'Create',
+      semesters: pickable, semesterId: defaultSem.id,
+    });
+    if (!form) return null;                // cancelled the class form — keep deck
+    const semesterId = form.semesterId || defaultSem.id;
+
+    // Warn (don't block) on a same-name class already in that semester.
+    const siblings = await repos.classes.listBySemester(semesterId);
+    const clash = siblings.find(
+      (c) => c.name.trim().toLowerCase() === form.name.trim().toLowerCase());
+    if (clash) {
+      const semName = semesters.find((s) => s.id === semesterId)?.name || 'this semester';
+      const ok = await confirmModal({
+        title: 'Create a second class with this name?',
+        bodyText: `“${form.name}” already exists in ${semName}. You can still create another.`,
+        confirmLabel: 'Create anyway', danger: false,
+      });
+      if (!ok) return pickClassForNewDeck(); // back to the picker, deck intact
+    }
+    return { newClass: { semesterId, name: form.name.trim(), color: form.color } };
+  }
+
+  // Double-click guard: one in-flight save at a time, so a frantic click
+  // can't create duplicate classes/decks.
+  const guardedSave = once(saveDeck);
 
   // ── claude.ai fallback ───────────────────────────────────────────────────
   async function copyPrompt() {
