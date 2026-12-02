@@ -17,6 +17,12 @@ Read it to port behavior faithfully; never copy its architecture
 - **Phase 6 (polish & ship) — complete; awaiting Matt's review.** The app is
   feature-complete. Phases 0–5 verified; Phase 4 confirmed live (real
   generation + phone sync).
+- Post-Phase-6: the save-deck class picker (BuilderPage) can create a new
+  class inline (`src/pages/saveNewDeck.js` — class written before deck, so
+  offline replay order holds). The semester page supports dragging a deck
+  card onto another class section to move it (`src/ui/deckDragDrop.js` +
+  `dragDropLogic.js`), using the same `repos.decks.moveToClass` write as
+  "Move to another class" — verified live via `scripts/e2e-dragdrop.mjs`.
 - Migrations to run in Supabase, in order: `0001_init.sql`, then
   `0002_preset_description.sql`.
 - PWA: `src/sw.js` + `src/sw-cache.js`. The deploy-swap (no stale bundle) is

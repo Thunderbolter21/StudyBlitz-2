@@ -315,7 +315,10 @@ textarea { resize: vertical; line-height: 1.55; }
   grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
   gap: var(--space-3);
 }
-.deck-card { display: flex; flex-direction: column; gap: var(--space-2); }
+.deck-card {
+  display: flex; flex-direction: column; gap: var(--space-2);
+  touch-action: none; /* we drive scroll-vs-drag manually, see deckDragDrop.js */
+}
 .deck-card .deck-title {
   font-family: var(--font-serif);
   font-weight: 600;
@@ -330,6 +333,49 @@ textarea { resize: vertical; line-height: 1.55; }
   font-size: var(--text-sm);
   padding: var(--space-2) 0;
 }
+
+/* ── Drag & drop: moving a deck card onto another class section ─────── */
+.class-dropzone {
+  border: 2px dashed var(--rule-line);
+  border-radius: var(--radius-card);
+  padding: 0 var(--space-3);
+  transition: border-color var(--dur-1), background var(--dur-1);
+}
+.class-section.drop-hover {
+  outline: 2px dashed var(--cls-color, var(--graphite));
+  outline-offset: 4px;
+  border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--cls-color, var(--graphite)) 8%, transparent);
+  transition: background var(--dur-1);
+}
+.class-section.drop-hover .class-dropzone { border-color: var(--cls-color, var(--graphite)); }
+
+/* The original card's spot while it's being dragged. */
+.deck-card.drag-source { opacity: 0.35; }
+
+/* The floating clone that follows the pointer. */
+.drag-ghost {
+  z-index: 1000;
+  box-shadow: var(--shadow-lift);
+  cursor: grabbing;
+}
+.drag-ghost.drag-lift-cue { animation: deck-lift-cue var(--dur-1) var(--ease-out); }
+@keyframes deck-lift-cue {
+  from { transform: scale(1); }
+  50%  { transform: scale(1.08); }
+  to   { transform: scale(1.03); }
+}
+
+/* Settling into a new class after a successful drop. */
+.deck-landed { animation: deck-land var(--dur-2) var(--ease-out); }
+@keyframes deck-land {
+  from { transform: scale(0.92); opacity: 0.6; }
+  to   { transform: scale(1); opacity: 1; }
+}
+
+/* Dragging disables text selection and hover lift so nothing fights the gesture. */
+body.dnd-active { user-select: none; }
+body.dnd-active .index-card.lift:hover { transform: none; box-shadow: var(--shadow-card); }
 
 /* ── Quiz Builder ────────────────────────────────────────── */
 .key-chip { border: none; cursor: pointer; min-height: var(--touch-min); }

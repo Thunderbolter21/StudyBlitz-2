@@ -8,6 +8,7 @@ import { promptModal, confirmModal, selectModal, classFormModal } from '../ui/di
 import { openMenu } from '../ui/menu.js';
 import { showToast } from '../ui/toast.js';
 import { EMPTY_PENCIL } from '../ui/decorations.js';
+import { attachDeckDragDrop } from '../ui/deckDragDrop.js';
 import { openRegenerateModal } from './RegenModal.js';
 import {
   openQuizModal, startDrill, collectDueQuestions, collectWeakQuestions,
@@ -147,7 +148,7 @@ export function renderHomePage(outlet, { repos, sync, appStore, sources }) {
           ${classes.map((cls) => {
             const decks = decksByClass.get(cls.id);
             return `
-              <section class="class-section" style="--cls-color:${esc(cls.color)}">
+              <section class="class-section" data-class-id="${esc(cls.id)}" style="--cls-color:${esc(cls.color)}">
                 <div class="class-section-header">
                   <span class="class-dot"></span>
                   <h3>${esc(cls.name)}</h3>
@@ -156,7 +157,7 @@ export function renderHomePage(outlet, { repos, sync, appStore, sources }) {
                   <button class="icon-btn" data-class-menu="${cls.id}" aria-label="Class options">⋯</button>
                 </div>
                 ${decks.length === 0
-                  ? `<p class="class-empty">No decks yet — add one, then fill it from the Quiz Builder.</p>`
+                  ? `<div class="class-dropzone"><p class="class-empty">No decks yet — add one, then fill it from the Quiz Builder.</p></div>`
                   : `<div class="deck-grid">
                       ${decks.map((d) => {
                         const st = statsByDeck.get(d.id);
@@ -333,6 +334,10 @@ export function renderHomePage(outlet, { repos, sync, appStore, sources }) {
     for (const card of outlet.querySelectorAll('[data-deck-open]')) {
       card.addEventListener('click', (e) => {
         if (e.target.closest('.icon-btn')) return; // the menu, not the card
+        // A drag-and-drop move just happened on this exact card — the
+        // browser still fires a click right after pointerup, but it must
+        // not also launch the quiz. See deckDragDrop.js.
+        if (card.dataset.dragMoved) { delete card.dataset.dragMoved; return; }
         void openDeck(card.dataset.deckOpen);
       });
       card.addEventListener('keydown', (e) => {
@@ -342,6 +347,10 @@ export function renderHomePage(outlet, { repos, sync, appStore, sources }) {
         }
       });
     }
+    attachDeckDragDrop({
+      outlet, repos,
+      getClassName: (id) => classes.find((c) => c.id === id)?.name,
+    });
 
     const reviewBtn = outlet.querySelector('[data-review-due]');
     if (reviewBtn) {
