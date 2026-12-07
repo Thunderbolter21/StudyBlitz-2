@@ -3,6 +3,12 @@
 // The free-text instruction box ADDS to the chosen preset (never replaces).
 // Built-ins ship here; user-saved presets live in the presets table.
 
+// Soft guideline, not a hard cap (the presets.body DB column is unbounded
+// text) — shown as a live character count in the edit form so a preset
+// doesn't quietly grow into something that crowds out the actual notes in
+// the generation prompt.
+export const PRESET_BODY_SOFT_LIMIT = 2000;
+
 export const BUILT_IN_PRESETS = [
   {
     id: 'builtin-exam-mc',

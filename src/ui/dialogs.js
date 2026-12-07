@@ -201,3 +201,58 @@ export function classFormModal({ title, name = '', color = CLASS_COLORS[1], subm
     };
   });
 }
+
+// Create/edit a custom preset: name, one-line description, and the full
+// instruction body. Resolves {name, description, body} (all trimmed) or
+// null on cancel/dismiss. `softLimit`, if given, shows a live character
+// count under the body textarea (not enforced — just a guideline).
+// Guards against a double-click on Save: the result resolves at most once.
+export function presetFormModal({ title, name = '', description = '', body = '', submitLabel = 'Save preset', softLimit = null }) {
+  return new Promise((resolve) => {
+    let submitted = false;
+    const form = document.createElement('form');
+    form.innerHTML = `
+      <label for="dlg-pname">Preset name</label>
+      <input id="dlg-pname" type="text" value="${esc(name)}" required
+             style="margin-bottom:var(--space-3)" />
+      <label for="dlg-pdesc">One-line description (shown in the picker)</label>
+      <input id="dlg-pdesc" type="text" value="${esc(description)}" style="margin-bottom:var(--space-3)" />
+      <label for="dlg-pbody">Instructions</label>
+      <textarea id="dlg-pbody" rows="8" required>${esc(body)}</textarea>
+      <p class="auth-sub" id="dlg-pcount" style="margin-top:var(--space-1)"></p>
+      <div style="display:flex;gap:var(--space-2);justify-content:flex-end;margin-top:var(--space-3)">
+        <button type="button" class="btn-ghost" data-cancel>Cancel</button>
+        <button type="submit" class="btn-primary">${esc(submitLabel)}</button>
+      </div>`;
+    const close = openModal({ title, body: form, onClose: () => resolve(null) });
+    const nameInput = form.querySelector('#dlg-pname');
+    const descInput = form.querySelector('#dlg-pdesc');
+    const bodyInput = form.querySelector('#dlg-pbody');
+    const countEl = form.querySelector('#dlg-pcount');
+
+    const updateCount = () => {
+      if (!softLimit) return;
+      const n = bodyInput.value.length;
+      countEl.textContent = n > softLimit
+        ? `${n} / ${softLimit} characters — quite long; consider trimming`
+        : `${n} / ${softLimit} characters`;
+      countEl.classList.toggle('error', n > softLimit);
+    };
+    updateCount();
+    bodyInput.addEventListener('input', updateCount);
+
+    nameInput.focus();
+    nameInput.select();
+    form.querySelector('[data-cancel]').onclick = () => close();
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      if (submitted) return;
+      const nameVal = nameInput.value.trim();
+      const bodyVal = bodyInput.value.trim();
+      if (!nameVal || !bodyVal) return;
+      submitted = true;
+      resolve({ name: nameVal, description: descInput.value.trim(), body: bodyVal });
+      close();
+    };
+  });
+}

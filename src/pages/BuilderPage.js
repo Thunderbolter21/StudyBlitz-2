@@ -10,14 +10,16 @@ import { GENERATION_MODEL_DEFAULT } from '../config.js';
 import { buildPromptText } from '../ai/generation.js';
 import { extractAndRepairJSON, normalizeQuestions, shuffleAnswerPositions } from '../ai/json-repair.js';
 import { planBatches, runGenerationBatches, topUpShortfall, describeBatchError } from '../ai/batchGeneration.js';
-import { BUILT_IN_PRESETS } from '../ai/presets.js';
+import { BUILT_IN_PRESETS, PRESET_BODY_SOFT_LIMIT } from '../ai/presets.js';
 import {
   classifyFile, readAsDataURL, compressImage, extractDocxText, extractPptxText,
   ACCEPTED_EXTENSIONS, MAX_FILES, MAX_FILE_BYTES,
 } from '../ai/extract-files.js';
 import { formatBytes } from '../engine/compress.js';
 import { openModal } from '../ui/modal.js';
-import { promptModal, confirmModal, selectModal, classFormModal, choiceModal } from '../ui/dialogs.js';
+import {
+  promptModal, confirmModal, selectModal, classFormModal, choiceModal, presetFormModal,
+} from '../ui/dialogs.js';
 import { saveNewDeckWithClass, once } from './saveNewDeck.js';
 import { showToast } from '../ui/toast.js';
 
@@ -92,7 +94,10 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
                 <span class="preset-desc">${esc(p.description || 'Your saved preset')}</span>
                 <span class="preset-links">
                   <button class="btn-link" data-preview="${esc(p.id)}" type="button">Preview</button>
-                  ${p.custom ? `<button class="btn-link" data-del-preset="${esc(p.id)}" type="button">Delete</button>` : ''}
+                  ${p.custom
+                    ? `<button class="btn-link" data-edit-preset="${esc(p.id)}" type="button">Edit</button>
+                       <button class="btn-link" data-del-preset="${esc(p.id)}" type="button">Delete</button>`
+                    : `<button class="btn-link" data-dup-preset="${esc(p.id)}" type="button">Duplicate and edit</button>`}
                 </span>
               </div>`).join('')}
         </div>
@@ -648,16 +653,88 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
   }
 
   // ── Preset interactions ──────────────────────────────────────────────────
-  function previewPreset(preset) {
-    openModal({
-      title: preset.name,
-      body: `
-        <p class="auth-sub">${esc(preset.description || 'Your saved preset')}</p>
-        <div class="paper-sheet ruled" style="box-shadow:none;border:1px solid var(--paper-shade)">
-          <div class="ruled-content" style="white-space:pre-wrap;font-size:var(--text-sm)">${esc(preset.body)}</div>
-        </div>
-        <p class="auth-sub" style="margin-top:var(--space-3)">This text is sent to Claude together with your notes.</p>`,
+  // Returns the Preview/Edit/Duplicate button for a preset card, so focus
+  // can be restored to it after a modal closes (Escape/Cancel/after save).
+  function focusPresetCard(id) {
+    const card = outlet.querySelector(`.preset-card[data-preset="${id}"]`);
+    card?.querySelector('button')?.focus();
+  }
+
+  function previewPreset(preset, triggerEl) {
+    const body = document.createElement('div');
+    body.innerHTML = `
+      <p class="auth-sub">${esc(preset.description || 'Your saved preset')}</p>
+      <div class="paper-sheet ruled" style="box-shadow:none;border:1px solid var(--paper-shade)">
+        <div class="ruled-content" style="white-space:pre-wrap;font-size:var(--text-sm)">${esc(preset.body)}</div>
+      </div>
+      <p class="auth-sub" style="margin-top:var(--space-3)">This text is sent to Claude together with your notes.</p>
+      <div style="display:flex;justify-content:flex-end;margin-top:var(--space-3)">
+        ${preset.custom
+          ? '<button class="btn-ghost" data-action type="button">✏️ Edit</button>'
+          : '<button class="btn-ghost" data-action type="button">⎘ Duplicate and edit</button>'}
+      </div>`;
+    const close = openModal({ title: preset.name, body, onClose: () => triggerEl?.focus() });
+    body.querySelector('[data-action]').onclick = async () => {
+      close();
+      if (preset.custom) await editPreset(preset);
+      else await duplicatePreset(preset);
+    };
+  }
+
+  // Opens the preset form, pre-filled, and loops back to it (keeping what
+  // was typed) if the name collides with another preset — a WARNING, not
+  // a block, per the duplicate-name rule. Resolves the form result or null
+  // if the user cancels at any point.
+  async function openPresetForm({ title, name, description, body, submitLabel, excludeId }) {
+    for (;;) {
+      const result = await presetFormModal({
+        title, name, description, body, submitLabel, softLimit: PRESET_BODY_SOFT_LIMIT,
+      });
+      if (!result) return null;
+      const clash = allPresetsCache.some(
+        (p) => p.id !== excludeId && p.name.trim().toLowerCase() === result.name.trim().toLowerCase());
+      if (!clash) return result;
+      const proceed = await confirmModal({
+        title: 'Name already used',
+        bodyText: `A preset named "${result.name}" already exists. Save anyway?`,
+        confirmLabel: 'Save anyway', danger: false,
+      });
+      if (proceed) return result;
+      ({ name, description, body } = result); // back to the form with what they typed
+    }
+  }
+
+  // Edits a CUSTOM preset in place — same row, same id, so it syncs as a
+  // per-row update (never a duplicate). If this preset is currently
+  // selected in the Builder, the selection is untouched: `selectedPresetId`
+  // doesn't change, and the cache is updated immediately so the very next
+  // generation reads the NEW body text, not a stale one.
+  async function editPreset(preset, triggerEl) {
+    const result = await openPresetForm({
+      title: 'Edit preset', name: preset.name, description: preset.description || '', body: preset.body,
+      submitLabel: 'Save changes', excludeId: preset.id,
     });
+    if (!result) { triggerEl?.focus(); return; } // cancelled — nothing changes
+    const updated = await repos.presets.update(preset.id, result);
+    allPresetsCache = allPresetsCache.map((p) => (p.id === preset.id ? { ...updated, custom: true } : p));
+    showToast('✓ Preset updated');
+    await render();
+    focusPresetCard(preset.id);
+  }
+
+  // Built-ins are read-only: this always creates a NEW custom preset
+  // (pre-filled from the built-in) and never touches the built-in itself.
+  async function duplicatePreset(preset, triggerEl) {
+    const result = await openPresetForm({
+      title: 'Duplicate preset', name: `Copy of ${preset.name}`, description: preset.description || '',
+      body: preset.body, submitLabel: 'Save as new preset', excludeId: null,
+    });
+    if (!result) { triggerEl?.focus(); return; }
+    const created = await repos.presets.create(result);
+    allPresetsCache = [...allPresetsCache, { ...created, custom: true }];
+    showToast('✓ Preset created');
+    await render();
+    focusPresetCard(created.id);
   }
 
   async function saveCustomPreset() {
@@ -716,7 +793,19 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
       const preview = e.target.closest('[data-preview]');
       if (preview) {
         const preset = allPresetsCache.find((p) => p.id === preview.dataset.preview);
-        if (preset) previewPreset(preset);
+        if (preset) previewPreset(preset, preview);
+        return;
+      }
+      const editBtn = e.target.closest('[data-edit-preset]');
+      if (editBtn) {
+        const preset = allPresetsCache.find((p) => p.id === editBtn.dataset.editPreset);
+        if (preset) await editPreset(preset, editBtn);
+        return;
+      }
+      const dupBtn = e.target.closest('[data-dup-preset]');
+      if (dupBtn) {
+        const preset = allPresetsCache.find((p) => p.id === dupBtn.dataset.dupPreset);
+        if (preset) await duplicatePreset(preset, dupBtn);
         return;
       }
       const del = e.target.closest('[data-del-preset]');

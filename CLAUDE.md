@@ -23,6 +23,7 @@ Read it to port behavior faithfully; never copy its architecture
   card onto another class section to move it (`src/ui/deckDragDrop.js` +
   `dragDropLogic.js`), using the same `repos.decks.moveToClass` write as
   "Move to another class" — verified live via `scripts/e2e-dragdrop.mjs`.
+- Post-Phase-6: custom presets (Quiz Builder) can now be Edited in place (`repos.presets.update`, same row/id) or, for built-ins, "Duplicate and edit" (`repos.presets.create`) — both via `presetFormModal` in `src/ui/dialogs.js`.
 - Post-Phase-6 bugfix: generation requests over `BATCH_SIZE` (15, in
   `src/config.js`) are split into sequential API calls by
   `src/ai/batchGeneration.js` — a flat `max_tokens: 8192` used to silently
