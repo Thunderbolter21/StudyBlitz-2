@@ -9,8 +9,42 @@
 
 import {
   GENERATION_MODEL_DEFAULT, TOKENS_PER_QUESTION, OUTPUT_OVERHEAD_TOKENS, MAX_OUTPUT_TOKENS_CEILING,
+  RATE_LIMIT_BACKOFF_MS,
 } from '../config.js';
 import { extractAndRepairJSON } from './json-repair.js';
+
+// A plain Error shaped like an AbortError, so existing `err.name ===
+// 'AbortError'` checks (fetchWithRetry/generateWithRetry) catch a
+// cancellation that happened during a sleep/backoff wait, not just one
+// that happened inside `fetch` itself.
+function cancelledDuringWait() {
+  const err = new Error('Cancelled');
+  err.name = 'AbortError';
+  return err;
+}
+
+// Waits `ms` via `sleep`, but resolves early (by rejecting with an
+// AbortError) the moment `signal` fires — so Cancel works immediately even
+// while a backoff/rate-limit wait is in progress, not just between calls.
+export function sleepOrAbort(ms, sleep, signal) {
+  if (!signal) return sleep(ms);
+  if (signal.aborted) return Promise.reject(cancelledDuringWait());
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(cancelledDuringWait());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    sleep(ms).then(() => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    });
+  });
+}
 
 // How many output tokens to request for a batch of `n` questions. See
 // config.js for where TOKENS_PER_QUESTION came from (measured from a real
@@ -38,12 +72,17 @@ export function parseApiError(status, responseText) {
   };
 }
 
-// ── Retry layer 1: network + 529 overload backoff (v1: fetchWithRetry) ──────
-// Overloaded → wait attempt*8s and retry; network blips → 5s; clean API
-// errors (bad key, rate limit) throw immediately with a friendly message;
-// a cancelled request (user clicked Cancel) also throws immediately —
-// retrying it would ignore the user's click.
-export async function fetchWithRetry(url, options, onRetryStatus, maxRetries = 3, sleep = defaultSleep) {
+// ── Retry layer 1: network + 529/429 backoff (v1: fetchWithRetry) ──────────
+// Overloaded (529) → wait attempt*8s and retry; rate-limited (429) → honor
+// the Retry-After header when the API sends one, otherwise use
+// RATE_LIMIT_BACKOFF_MS (15s/30s/60s) — five-plus sequential batches each
+// resending the full notes can trip a per-minute token limit even though
+// no single call is large; network blips → 5s; other clean API errors (bad
+// key, malformed request) throw immediately with a friendly message; a
+// cancelled request (user clicked Cancel, even mid-wait) also throws
+// immediately — retrying it would ignore the user's click.
+export async function fetchWithRetry(url, options, onRetryStatus, maxRetries = 4, sleep = defaultSleep) {
+  const signal = options?.signal;
   let lastErr = null;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
@@ -51,20 +90,31 @@ export async function fetchWithRetry(url, options, onRetryStatus, maxRetries = 3
       if (response.ok) return response;
       const text = await response.text();
       const { message, type } = parseApiError(response.status, text);
+
       if (type === 'overloaded_error' && attempt < maxRetries) {
         const delay = attempt * 8000;
         onRetryStatus?.(`Claude is busy — retrying in ${delay / 1000}s (attempt ${attempt}/${maxRetries})…`);
-        await sleep(delay);
+        await sleepOrAbort(delay, sleep, signal);
         continue;
       }
+      if (type === 'rate_limit_error' && attempt < maxRetries) {
+        const retryAfter = Number(response.headers?.get?.('retry-after'));
+        const delay = retryAfter > 0 ? retryAfter * 1000 : RATE_LIMIT_BACKOFF_MS[attempt - 1] ?? 60000;
+        onRetryStatus?.(`Rate limit reached, continuing in ${Math.round(delay / 1000)}s…`);
+        await sleepOrAbort(delay, sleep, signal);
+        continue;
+      }
+
       const apiError = new Error(message);
       apiError.isApiError = true;
+      apiError.status = response.status;
+      apiError.errorType = type;
       throw apiError;
     } catch (err) {
       if (err.name === 'AbortError') throw err; // cancelled — don't retry
       if (err.isApiError) throw err; // clean API error — don't retry
       lastErr = err;
-      if (attempt < maxRetries) await sleep(5000);
+      if (attempt < maxRetries) await sleepOrAbort(5000, sleep, signal);
     }
   }
   throw lastErr || new Error('Network error — check your connection');
@@ -97,7 +147,7 @@ export async function generateWithRetry({ apiKey, requestBody, extraHeaders = {}
           signal,
         },
         onStatus,
-        3,
+        4, // gives the 429 schedule (RATE_LIMIT_BACKOFF_MS) all 3 of its steps a chance
         sleep
       );
       const data = await resp.json();

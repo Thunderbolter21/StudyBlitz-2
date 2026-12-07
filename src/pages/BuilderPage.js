@@ -9,7 +9,7 @@
 import { GENERATION_MODEL_DEFAULT } from '../config.js';
 import { buildPromptText } from '../ai/generation.js';
 import { extractAndRepairJSON, normalizeQuestions, shuffleAnswerPositions } from '../ai/json-repair.js';
-import { planBatches, runGenerationBatches, topUpShortfall } from '../ai/batchGeneration.js';
+import { planBatches, runGenerationBatches, topUpShortfall, describeBatchError } from '../ai/batchGeneration.js';
 import { BUILT_IN_PRESETS } from '../ai/presets.js';
 import {
   classifyFile, readAsDataURL, compressImage, extractDocxText, extractPptxText,
@@ -302,27 +302,31 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
     }
   }
 
-  // A batch failed after its own retries (bad key, exhausted JSON retries,
-  // network). Earlier batches' questions are never thrown away — offer to
-  // save them as-is or retry just the failed batch.
+  // A batch failed after its own retries (rate limit, bad key, exhausted
+  // JSON retries, network, cut off twice). Earlier batches' questions are
+  // kept IMMEDIATELY — into `generated`/the preview — before the dialog
+  // below even opens, so dismissing it (Esc, backdrop click) can never
+  // lose them; "Retry" is the only further action needed.
   async function handleBatchFailure(err, inputs, prepared, ctx) {
     const partial = err.partialQuestions || [];
+    const { friendly, details } = describeBatchError(err);
     if (!partial.length) {
-      setStatus('❌ ' + err.message, true);
+      setStatus('❌ ' + friendly, true);
       return;
     }
-    const choices = [{ value: 'save', label: `Save the ${partial.length} we have` }];
-    if (err.failedBatchIndex != null) choices.push({ value: 'retry', label: 'Retry the failed batch' });
+    await finishBatchedGeneration(partial, inputs, prepared, ctx, { attemptTopUp: false });
+    if (err.failedBatchIndex == null) return; // nothing left to retry
+
     const choice = await choiceModal({
-      title: 'Generation ran into trouble',
-      bodyText: `${partial.length} of ${inputs.count} questions were generated before this happened: ${err.message}`,
-      choices,
+      title: 'Generation stopped partway',
+      bodyText: `${friendly} — ${partial.length} of ${inputs.count} questions were kept below.`,
+      detailsText: details,
+      choices: [
+        { value: 'dismiss', label: 'Keep these' },
+        { value: 'retry', label: `Retry from batch ${err.failedBatchIndex + 1}` },
+      ],
     });
-    if (choice === 'save') {
-      await finishBatchedGeneration(partial, inputs, prepared, ctx);
-    } else if (choice === 'retry') {
-      await retryFailedBatch(err, inputs, prepared, ctx);
-    }
+    if (choice === 'retry') await retryFailedBatch(err, inputs, prepared, ctx);
   }
 
   async function retryFailedBatch(err, inputs, prepared, ctx) {
@@ -357,14 +361,18 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
   let lastInputs = null;
   let lastCtx = null; // kept so "generate the missing ones" can top up later
 
-  // All batches ran (or the user chose to save a partial result). If the
-  // merged, deduped count is still short of what was requested, try ONE
-  // top-up call before giving up — see batchGeneration.js's topUpShortfall.
-  async function finishBatchedGeneration(questions, inputs, prepared, ctx) {
+  // All batches ran (or a partial result is being kept after a failure).
+  // If the merged, deduped count is still short of what was requested, try
+  // ONE top-up call before giving up — see batchGeneration.js's
+  // topUpShortfall. `attemptTopUp: false` skips that (used right after a
+  // hard failure, so we don't immediately hammer the API again without
+  // the user asking — the shortfall banner's "generate the missing" button
+  // covers that case on demand instead).
+  async function finishBatchedGeneration(questions, inputs, prepared, ctx, { attemptTopUp = true } = {}) {
     if (questions.length === 0) return setStatus('No valid questions came back — try again.', true);
 
     let finalQuestions = questions;
-    if (finalQuestions.length < inputs.count) {
+    if (attemptTopUp && finalQuestions.length < inputs.count) {
       setStatus(`Topping up ${inputs.count - finalQuestions.length} more question(s)…`);
       try {
         finalQuestions = await topUpShortfall({

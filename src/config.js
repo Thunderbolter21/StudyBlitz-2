@@ -43,6 +43,25 @@ export const MAX_OUTPUT_TOKENS_CEILING = 16000;
 // batches so no single call is big enough to risk truncation.
 export const BATCH_SIZE = 15;
 
+// ── Rate limits across sequential batches ──────────────────────────────────
+// Five-plus batches in a row, each re-sending the full notes/files, can trip
+// a key's per-minute input-token limit even though no single call is large.
+// Backoff schedule for a 429 when the API doesn't send a Retry-After header
+// (that header wins when present — see fetchWithRetry in generation.js).
+export const RATE_LIMIT_BACKOFF_MS = [15000, 30000, 60000];
+// A short pause between batches so the common case doesn't even need the
+// 429 retry above. Tune up if 429s keep happening on long (75-100q) runs.
+export const BATCH_PAUSE_MS = 4000;
+
+// ── Bounding the "don't repeat these" list sent to later batches ───────────
+// Without a cap this list is every prior question's full text, which grows
+// unboundedly on a big request and adds real input-token weight to every
+// later batch (compounding the rate-limit risk above). Only the PROMPT text
+// is capped/truncated here — dedupe itself still checks against every
+// question generated so far, never just the capped subset.
+export const AVOID_STEM_MAX_CHARS = 80;
+export const MAX_AVOID_STEMS = 40;
+
 // True when both Supabase env vars are present. The app refuses to start
 // without them (cloud-first — there is no local-only mode in v2).
 export function isSupabaseConfigured() {

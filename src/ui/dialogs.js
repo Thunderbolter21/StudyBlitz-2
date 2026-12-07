@@ -111,12 +111,20 @@ export function selectModal({ title, label = 'Choose', options, submitLabel = 'M
 
 // Offer several labeled actions (more than a yes/no). Resolves the chosen
 // `value` or null when dismissed without choosing. choices: [{value, label}].
-// The last choice renders as the primary button.
-export function choiceModal({ title, bodyText, choices }) {
+// The last choice renders as the primary button. Pass `detailsText` for a
+// collapsed "Show details" line (status codes, error types, usage numbers)
+// — kept out of the main message so the friendly text stays readable but
+// the technical info is always one click away, never thrown away.
+export function choiceModal({ title, bodyText, detailsText, choices }) {
   return new Promise((resolve) => {
     const body = document.createElement('div');
     body.innerHTML = `
       <p>${esc(bodyText)}</p>
+      ${detailsText ? `
+        <details style="margin-bottom:var(--space-3)">
+          <summary class="btn-link" style="display:inline-flex;cursor:pointer">Show details</summary>
+          <p class="auth-sub" style="margin-top:var(--space-2)">${esc(detailsText)}</p>
+        </details>` : ''}
       <div style="display:flex;gap:var(--space-2);justify-content:flex-end;flex-wrap:wrap">
         ${choices.map((c, i) => `
           <button type="button" class="${i === choices.length - 1 ? 'btn-primary' : 'btn-ghost'}"

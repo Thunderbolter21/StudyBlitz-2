@@ -41,6 +41,27 @@ Read it to port behavior faithfully; never copy its architecture
   Retry-the-failed-batch (`choiceModal` in `src/ui/dialogs.js`) — both
   BuilderPage and RegenModal go through the same batching path. Builder
   generation is cancellable mid-run via `AbortController`.
+- Post-Phase-6 bugfix #2: five-plus sequential batches (e.g. a 75-question
+  deck) each resend the full notes/files, which can trip a key's
+  per-minute input-token limit even though no single call is large — a
+  75-question run once stopped at 60 because 429 had NO retry path at all
+  (only 529 did). `fetchWithRetry` (`src/ai/generation.js`) now retries 429
+  too, honoring a `Retry-After` header when present and otherwise using
+  `RATE_LIMIT_BACKOFF_MS` (15s/30s/60s, in `src/config.js`); `BATCH_PAUSE_MS`
+  adds a small gap between batches so the common case doesn't even need
+  that retry. Backoff/rate-limit waits are abort-aware (`sleepOrAbort` in
+  `generation.js`) so Cancel works mid-wait, not just between calls. The
+  "don't repeat these" stem list sent to later batches is now bounded
+  (`AVOID_STEM_MAX_CHARS`/`MAX_AVOID_STEMS`, also in `config.js`) — dedupe
+  itself still checks every prior question, only the PROMPT text is capped.
+  Every batch failure is classified by `describeBatchError()` in
+  `batchGeneration.js` (rate limit / overloaded / API key / cut off /
+  network, plus a "Show details" line with batch number, HTTP status, and
+  usage — never a bare generic message). In BuilderPage the partial result
+  is written into the preview BEFORE the failure dialog opens, so
+  dismissing it (Esc, backdrop click) can never discard kept questions;
+  RegenModal treats a dismissed dialog the same as "save" for the same
+  reason (it has no persistent preview to stash into first).
 - Migrations to run in Supabase, in order: `0001_init.sql`, then
   `0002_preset_description.sql`.
 - PWA: `src/sw.js` + `src/sw-cache.js`. The deploy-swap (no stale bundle) is

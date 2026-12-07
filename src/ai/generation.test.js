@@ -3,7 +3,8 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
-  parseApiError, fetchWithRetry, generateWithRetry, buildPromptText, computeMaxTokensForBatch, API_URL,
+  parseApiError, fetchWithRetry, generateWithRetry, buildPromptText, computeMaxTokensForBatch,
+  sleepOrAbort, API_URL,
 } from './generation.js';
 import { BUILT_IN_PRESETS } from './presets.js';
 
@@ -21,9 +22,10 @@ const apiResponseWithStop = (questions, stopReason, usage = { output_tokens: 819
     usage,
   }),
 });
-const apiError = (status, type) => ({
+const apiError = (status, type, retryAfterHeader = null) => ({
   ok: false,
   status,
+  headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? retryAfterHeader : null) },
   text: async () => JSON.stringify({ error: { type } }),
 });
 const MC = { q: 'Q?', type: 'mc', opts: ['a', 'b', 'c', 'd'], ans: 1, explain: 'e' };
@@ -92,6 +94,92 @@ describe('fetchWithRetry — 529 overload backoff (v1 behavior)', () => {
     await expect(fetchWithRetry(API_URL, {}, null, 3, fakeSleep(sleeps))).rejects.toThrow(/aborted/i);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(sleeps).toEqual([]);
+  });
+});
+
+describe('fetchWithRetry — 429 rate limit is now retryable (the 60-of-75 bug)', () => {
+  it('honors a Retry-After header over the default schedule', async () => {
+    const sleeps = [];
+    const statuses = [];
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(apiError(429, 'rate_limit_error', '12')) // seconds
+      .mockResolvedValueOnce(apiResponse([MC]));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const resp = await fetchWithRetry(API_URL, {}, (s) => statuses.push(s), 4, fakeSleep(sleeps));
+    expect(resp.ok).toBe(true);
+    expect(sleeps).toEqual([12000]);
+    expect(statuses[0]).toMatch(/rate limit/i);
+    expect(statuses[0]).toMatch(/12s/);
+  });
+
+  it('falls back to the 15s/30s/60s schedule when there is no header', async () => {
+    const sleeps = [];
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(apiError(429, 'rate_limit_error'))
+      .mockResolvedValueOnce(apiError(429, 'rate_limit_error'))
+      .mockResolvedValueOnce(apiResponse([MC]));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const resp = await fetchWithRetry(API_URL, {}, null, 4, fakeSleep(sleeps));
+    expect(resp.ok).toBe(true);
+    expect(sleeps).toEqual([15000, 30000]);
+  });
+
+  it('exhausting all retries ends in the friendly rate-limit error, with status/errorType attached', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(apiError(429, 'rate_limit_error'));
+    vi.stubGlobal('fetch', fetchMock);
+    const err = await fetchWithRetry(API_URL, {}, null, 4, fakeSleep([])).catch((e) => e);
+    expect(err.message).toMatch(/too many requests/i);
+    expect(err.status).toBe(429);
+    expect(err.errorType).toBe('rate_limit_error');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('Cancel works immediately during a rate-limit backoff wait, not just between calls', async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn().mockResolvedValue(apiError(429, 'rate_limit_error'));
+    vi.stubGlobal('fetch', fetchMock);
+    const neverResolvingSleep = () => new Promise(() => {}); // only the abort should end this wait
+
+    const promise = fetchWithRetry(API_URL, { signal: controller.signal }, null, 4, neverResolvingSleep);
+    controller.abort();
+    const err = await promise.catch((e) => e);
+    expect(err.name).toBe('AbortError');
+    expect(fetchMock).toHaveBeenCalledTimes(1); // never got to a second attempt
+  });
+
+  it('529 overload backoff is unaffected by the 429 changes', async () => {
+    const sleeps = [];
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(apiError(529, 'overloaded_error'))
+      .mockResolvedValueOnce(apiResponse([MC]));
+    vi.stubGlobal('fetch', fetchMock);
+    const resp = await fetchWithRetry(API_URL, {}, null, 4, fakeSleep(sleeps));
+    expect(resp.ok).toBe(true);
+    expect(sleeps).toEqual([8000]);
+  });
+});
+
+describe('sleepOrAbort', () => {
+  it('resolves normally with no signal', async () => {
+    await expect(sleepOrAbort(10, fakeSleep([]), undefined)).resolves.toBeUndefined();
+  });
+
+  it('rejects immediately if the signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const err = await sleepOrAbort(10, fakeSleep([]), controller.signal).catch((e) => e);
+    expect(err.name).toBe('AbortError');
+  });
+
+  it('rejects as soon as the signal fires mid-wait, without waiting for the sleep', async () => {
+    const controller = new AbortController();
+    const neverResolvingSleep = () => new Promise(() => {});
+    const promise = sleepOrAbort(10, neverResolvingSleep, controller.signal);
+    controller.abort();
+    const err = await promise.catch((e) => e);
+    expect(err.name).toBe('AbortError');
   });
 });
 

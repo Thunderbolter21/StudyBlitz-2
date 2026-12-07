@@ -5,7 +5,7 @@
 // With no stored sources it falls back to topics + sample questions (v1).
 
 import { GENERATION_MODEL_DEFAULT } from '../config.js';
-import { planBatches, runGenerationBatches, topUpShortfall } from '../ai/batchGeneration.js';
+import { planBatches, runGenerationBatches, topUpShortfall, describeBatchError } from '../ai/batchGeneration.js';
 import { extractDocxText, extractPptxText } from '../ai/extract-files.js';
 import { base64ToBytes, formatBytes } from '../engine/compress.js';
 import { openModal } from '../ui/modal.js';
@@ -177,27 +177,33 @@ export async function openRegenerateModal({ deck, repos, sources }) {
     close();
   }
 
-  // A batch failed after its own retries. Keep whatever was generated
-  // before that and offer to save it (replace/save-as-new with fewer
-  // questions than asked) or retry just the failed batch.
+  // A batch failed after its own retries (rate limit, bad key, network,
+  // cut off twice...). Keep whatever was generated before that — there is
+  // no in-page preview here (unlike the Builder), so unlike there, "keep"
+  // means actually writing it to the deck. Dismissing the dialog (Esc,
+  // backdrop click) is treated the SAME as "save" below, specifically so
+  // closing it can never silently throw away the questions that were kept.
   async function handleRegenBatchFailure(err, mode, count) {
     const partial = err.partialQuestions || [];
+    const { friendly, details } = describeBatchError(err);
     if (!partial.length) {
-      setStatus('❌ ' + err.message, true);
+      setStatus('❌ ' + friendly, true);
       return;
     }
     const instructions = body.querySelector('#rg-instructions').value.trim();
     const choices = [{ value: 'save', label: `Save the ${partial.length} we have` }];
-    if (err.failedBatchIndex != null) choices.push({ value: 'retry', label: 'Retry the failed batch' });
+    if (err.failedBatchIndex != null) choices.push({ value: 'retry', label: `Retry from batch ${err.failedBatchIndex + 1}` });
     const choice = await choiceModal({
-      title: 'Regeneration ran into trouble',
-      bodyText: `${partial.length} of ${count} questions were generated before this happened: ${err.message}`,
+      title: 'Regeneration stopped partway',
+      bodyText: `${friendly} — ${partial.length} of ${count} questions were generated before this happened.`,
+      detailsText: details,
       choices,
     });
-    if (choice === 'save') {
-      await finishWithQuestions(partial, mode, count, instructions);
-    } else if (choice === 'retry') {
+    if (choice === 'retry') {
       await run(mode, { failedBatchIndex: err.failedBatchIndex, partialQuestions: partial });
+    } else {
+      // 'save', or dismissed without choosing — never silently discard it.
+      await finishWithQuestions(partial, mode, count, instructions);
     }
   }
 
