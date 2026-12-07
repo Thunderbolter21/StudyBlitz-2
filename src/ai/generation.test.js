@@ -3,7 +3,7 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
-  parseApiError, fetchWithRetry, generateWithRetry, buildPromptText, API_URL,
+  parseApiError, fetchWithRetry, generateWithRetry, buildPromptText, computeMaxTokensForBatch, API_URL,
 } from './generation.js';
 import { BUILT_IN_PRESETS } from './presets.js';
 
@@ -12,6 +12,14 @@ afterEach(() => vi.unstubAllGlobals());
 const apiResponse = (questions) => ({
   ok: true,
   json: async () => ({ content: [{ type: 'text', text: JSON.stringify(questions) }] }),
+});
+const apiResponseWithStop = (questions, stopReason, usage = { output_tokens: 8192 }) => ({
+  ok: true,
+  json: async () => ({
+    content: [{ type: 'text', text: JSON.stringify(questions) }],
+    stop_reason: stopReason,
+    usage,
+  }),
 });
 const apiError = (status, type) => ({
   ok: false,
@@ -75,6 +83,16 @@ describe('fetchWithRetry — 529 overload backoff (v1 behavior)', () => {
     expect(resp.ok).toBe(true);
     expect(sleeps).toEqual([5000]);
   });
+
+  it('rethrows an aborted (cancelled) request immediately, without retrying', async () => {
+    const abortErr = new DOMException('The operation was aborted', 'AbortError');
+    const sleeps = [];
+    const fetchMock = vi.fn().mockRejectedValue(abortErr);
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchWithRetry(API_URL, {}, null, 3, fakeSleep(sleeps))).rejects.toThrow(/aborted/i);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sleeps).toEqual([]);
+  });
 });
 
 describe('generateWithRetry — whole-call retry on bad JSON (v1 behavior)', () => {
@@ -109,6 +127,46 @@ describe('generateWithRetry — whole-call retry on bad JSON (v1 behavior)', () 
     await expect(generateWithRetry({ apiKey: 'k', requestBody: {}, sleep: fakeSleep([]) }))
       .rejects.toThrow(/No valid questions/);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('generateWithRetry — truncation is never silent success (the 40→12 bug)', () => {
+  it('throws isTruncated instead of returning salvaged questions, on the FIRST attempt (no wasted retries)', async () => {
+    // Response is "ok" and jsonrepair salvaged 1 complete question — the
+    // old code treated this as success. It must not anymore.
+    const fetchMock = vi.fn().mockResolvedValue(apiResponseWithStop([MC], 'max_tokens'));
+    vi.stubGlobal('fetch', fetchMock);
+    const err = await generateWithRetry({ apiKey: 'k', requestBody: {}, sleep: fakeSleep([]) })
+      .catch((e) => e);
+    expect(err.isTruncated).toBe(true);
+    expect(err.parsedQuestions).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1); // no pointless same-params retries
+  });
+
+  it('does not flag a normal end_turn response as truncated', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(apiResponseWithStop([MC], 'end_turn'));
+    vi.stubGlobal('fetch', fetchMock);
+    const out = await generateWithRetry({ apiKey: 'k', requestBody: {}, sleep: fakeSleep([]) });
+    expect(out).toHaveLength(1);
+  });
+
+  it('a response with no stop_reason at all (older mocks, or fields omitted) is unaffected', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(apiResponse([MC]));
+    vi.stubGlobal('fetch', fetchMock);
+    const out = await generateWithRetry({ apiKey: 'k', requestBody: {}, sleep: fakeSleep([]) });
+    expect(out).toHaveLength(1);
+  });
+});
+
+describe('computeMaxTokensForBatch', () => {
+  it('scales with batch size using the measured per-question estimate', () => {
+    expect(computeMaxTokensForBatch(15)).toBe(15 * 700 + 400); // 10900
+    expect(computeMaxTokensForBatch(10)).toBe(10 * 700 + 400); // 7400
+    expect(computeMaxTokensForBatch(1)).toBe(1 * 700 + 400);   // 1100
+  });
+
+  it('never exceeds the safety ceiling even for a hypothetically huge batch', () => {
+    expect(computeMaxTokensForBatch(1000)).toBe(16000);
   });
 });
 

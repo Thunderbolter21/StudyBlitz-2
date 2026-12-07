@@ -23,6 +23,24 @@ Read it to port behavior faithfully; never copy its architecture
   card onto another class section to move it (`src/ui/deckDragDrop.js` +
   `dragDropLogic.js`), using the same `repos.decks.moveToClass` write as
   "Move to another class" — verified live via `scripts/e2e-dragdrop.mjs`.
+- Post-Phase-6 bugfix: generation requests over `BATCH_SIZE` (15, in
+  `src/config.js`) are split into sequential API calls by
+  `src/ai/batchGeneration.js` — a flat `max_tokens: 8192` used to silently
+  truncate large asks (a 40-question request came back as ~12, with no
+  warning, because `jsonrepair` salvages a cut-off array and
+  `generateWithRetry` treated that as success). `max_tokens` is now
+  `computeMaxTokensForBatch()` in `src/ai/generation.js`, scaled from
+  `TOKENS_PER_QUESTION` (measured from that real truncation, not guessed —
+  see the comment in `src/config.js`). `generateWithRetry` now reads
+  `stop_reason`/`usage` and throws `isTruncated` instead of ever returning
+  a salvaged partial as success; the batch orchestrator retries a
+  truncated batch once at half size, dedupes stems across batches, tops up
+  any remaining shortfall with one more call, and surfaces "Got X of N" in
+  the UI instead of an unconditional checkmark. A hard batch failure keeps
+  every earlier batch's questions and offers Save-what-we-have or
+  Retry-the-failed-batch (`choiceModal` in `src/ui/dialogs.js`) — both
+  BuilderPage and RegenModal go through the same batching path. Builder
+  generation is cancellable mid-run via `AbortController`.
 - Migrations to run in Supabase, in order: `0001_init.sql`, then
   `0002_preset_description.sql`.
 - PWA: `src/sw.js` + `src/sw-cache.js`. The deploy-swap (no stale bundle) is

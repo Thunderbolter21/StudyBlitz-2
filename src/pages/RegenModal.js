@@ -5,11 +5,11 @@
 // With no stored sources it falls back to topics + sample questions (v1).
 
 import { GENERATION_MODEL_DEFAULT } from '../config.js';
-import { buildPromptText, generateQuestions } from '../ai/generation.js';
-import { normalizeQuestions, shuffleAnswerPositions } from '../ai/json-repair.js';
+import { planBatches, runGenerationBatches, topUpShortfall } from '../ai/batchGeneration.js';
 import { extractDocxText, extractPptxText } from '../ai/extract-files.js';
 import { base64ToBytes, formatBytes } from '../engine/compress.js';
 import { openModal } from '../ui/modal.js';
+import { choiceModal } from '../ui/dialogs.js';
 import { showToast } from '../ui/toast.js';
 
 const esc = (s) =>
@@ -54,7 +54,7 @@ export async function openRegenerateModal({ deck, repos, sources }) {
     statusEl.classList.toggle('error', isError);
   };
 
-  async function run(mode) {
+  async function run(mode, resume = null) {
     const settings = await repos.settings.get();
     if (!settings.anthropicApiKey) return setStatus('No API key — add one in the Quiz Builder first.', true);
 
@@ -64,7 +64,7 @@ export async function openRegenerateModal({ deck, repos, sources }) {
 
     try {
       // Rebuild content parts from stored sources.
-      const parts = [];
+      const baseParts = [];
       const urls = [];
       let extractedText = '';
       for (const [i, src] of sourceRows.entries()) {
@@ -74,9 +74,9 @@ export async function openRegenerateModal({ deck, repos, sources }) {
         const data = await sources.loadData(src);
         if (!data) continue;
         if (src.kind === 'pdf') {
-          parts.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } });
+          baseParts.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } });
         } else if (src.kind === 'image') {
-          parts.push({ type: 'image', source: { type: 'base64', media_type: src.mediaType || 'image/jpeg', data } });
+          baseParts.push({ type: 'image', source: { type: 'base64', media_type: src.mediaType || 'image/jpeg', data } });
         } else {
           const buffer = base64ToBytes(data).buffer;
           const text = src.kind === 'docx' ? await extractDocxText(buffer) : await extractPptxText(buffer);
@@ -86,7 +86,7 @@ export async function openRegenerateModal({ deck, repos, sources }) {
 
       // Fallback context when nothing usable was stored (v1 behavior).
       let notesText = (deck.generationNotes || '') + extractedText;
-      if (parts.length === 0 && !notesText.trim() && urls.length === 0) {
+      if (baseParts.length === 0 && !notesText.trim() && urls.length === 0) {
         const topics = [...new Set(questions.map((q) => q.cat).filter(Boolean))];
         const samples = questions.slice(0, 10).map((q) => `- ${q.q}`).join('\n');
         notesText =
@@ -94,57 +94,110 @@ export async function openRegenerateModal({ deck, repos, sources }) {
           `Sample existing questions — generate DIFFERENT questions covering similar ground:\n${samples}`;
       }
 
-      parts.push({
-        type: 'text',
-        text: buildPromptText({ deckName: deck.name, count, instructions, notesText, urls }),
-      });
-
-      setStatus('Calling Claude…');
-      const raw = await generateQuestions({
+      const ctx = {
         apiKey: settings.anthropicApiKey,
         model: settings.model || GENERATION_MODEL_DEFAULT,
-        contentParts: parts,
         hasUrls: urls.length > 0,
+        baseParts,
+        promptParams: { deckName: deck.name, instructions, notesText, urls },
         onStatus: setStatus,
-      });
-      const valid = normalizeQuestions(raw).map((q) => shuffleAnswerPositions(q));
-      if (!valid.length) throw new Error('No valid questions came back');
+      };
 
-      if (mode === 'replace') {
-        await repos.questions.replaceForDeck(deck.id, valid);
-        await repos.decks.update(deck.id, {
-          generationInstructions: instructions,
-          generationCount: (deck.generationCount || 1) + 1,
-          lastScore: null,
+      // Large counts are split into sequential batches (see
+      // batchGeneration.js) so no single call risks truncation. A batch
+      // failure here keeps everything generated so far and offers the
+      // same save/retry choice as the Builder.
+      let valid;
+      try {
+        valid = await runGenerationBatches({
+          ...ctx,
+          batchSizes: planBatches(count),
+          startIndex: resume?.failedBatchIndex ?? 0,
+          existingQuestions: resume?.partialQuestions ?? [],
+          onProgress: ({ from, to, totalBatches }) => setStatus(
+            totalBatches > 1 ? `Writing questions ${from}-${to} of ${count}…` : 'Calling Claude…'
+          ),
         });
-        showToast(`✓ "${deck.name}" regenerated — ${valid.length} new questions`);
-      } else {
-        const version = (deck.generationCount || 1) + 1;
-        const newDeck = await repos.decks.create({
-          classId: deck.classId,
-          name: `${deck.name} (v${version})`,
-          generationInstructions: instructions,
-          generationNotes: deck.generationNotes || '',
-          generationCount: 1,
-        });
-        await repos.questions.createMany(newDeck.id, valid);
-        // Share the stored source objects: copy the metadata rows so the new
-        // deck can regenerate too. (Storage objects are never deleted on
-        // deck delete in v2, so sharing paths is safe; Phase 6 adds GC.)
-        for (const src of sourceRows) {
-          await repos.sourceFiles.create({
-            deckId: newDeck.id, name: src.name, kind: src.kind,
-            mediaType: src.mediaType, sizeBytes: src.sizeBytes,
-            originalSize: src.originalSize, storagePath: src.storagePath,
-            sourceUrl: src.sourceUrl,
-          });
-        }
-        showToast(`✨ "${newDeck.name}" created — ${valid.length} questions`);
+      } catch (err) {
+        for (const btn of body.querySelectorAll('button, input, textarea')) btn.disabled = false;
+        await handleRegenBatchFailure(err, mode, count);
+        return;
       }
-      close();
+
+      if (valid.length < count) {
+        setStatus(`Topping up ${count - valid.length} more question(s)…`);
+        try {
+          valid = await topUpShortfall({ ...ctx, existingQuestions: valid, shortfall: count - valid.length });
+        } catch { /* keep what we have — the shortfall note below still shows */ }
+      }
+      if (!valid.length) throw new Error('No valid questions came back');
+      await finishWithQuestions(valid, mode, count, instructions);
     } catch (err) {
       setStatus('❌ ' + err.message, true);
       for (const btn of body.querySelectorAll('button, input, textarea')) btn.disabled = false;
+    }
+  }
+
+  // Writes `valid` into the deck (replace or save-as-new) and closes the
+  // modal. Shared by the normal success path and "save what we have"
+  // after a batch failure, so a partial result saves exactly like a full one.
+  async function finishWithQuestions(valid, mode, count, instructions) {
+    const shortfallNote = valid.length < count ? ` (${valid.length} of ${count} requested)` : '';
+    if (mode === 'replace') {
+      await repos.questions.replaceForDeck(deck.id, valid);
+      await repos.decks.update(deck.id, {
+        generationInstructions: instructions,
+        generationCount: (deck.generationCount || 1) + 1,
+        lastScore: null,
+      });
+      showToast(`✓ "${deck.name}" regenerated — ${valid.length} new questions${shortfallNote}`);
+    } else {
+      const version = (deck.generationCount || 1) + 1;
+      const newDeck = await repos.decks.create({
+        classId: deck.classId,
+        name: `${deck.name} (v${version})`,
+        generationInstructions: instructions,
+        generationNotes: deck.generationNotes || '',
+        generationCount: 1,
+      });
+      await repos.questions.createMany(newDeck.id, valid);
+      // Share the stored source objects: copy the metadata rows so the new
+      // deck can regenerate too. (Storage objects are never deleted on
+      // deck delete in v2, so sharing paths is safe; Phase 6 adds GC.)
+      for (const src of sourceRows) {
+        await repos.sourceFiles.create({
+          deckId: newDeck.id, name: src.name, kind: src.kind,
+          mediaType: src.mediaType, sizeBytes: src.sizeBytes,
+          originalSize: src.originalSize, storagePath: src.storagePath,
+          sourceUrl: src.sourceUrl,
+        });
+      }
+      showToast(`✨ "${newDeck.name}" created — ${valid.length} questions${shortfallNote}`);
+    }
+    close();
+  }
+
+  // A batch failed after its own retries. Keep whatever was generated
+  // before that and offer to save it (replace/save-as-new with fewer
+  // questions than asked) or retry just the failed batch.
+  async function handleRegenBatchFailure(err, mode, count) {
+    const partial = err.partialQuestions || [];
+    if (!partial.length) {
+      setStatus('❌ ' + err.message, true);
+      return;
+    }
+    const instructions = body.querySelector('#rg-instructions').value.trim();
+    const choices = [{ value: 'save', label: `Save the ${partial.length} we have` }];
+    if (err.failedBatchIndex != null) choices.push({ value: 'retry', label: 'Retry the failed batch' });
+    const choice = await choiceModal({
+      title: 'Regeneration ran into trouble',
+      bodyText: `${partial.length} of ${count} questions were generated before this happened: ${err.message}`,
+      choices,
+    });
+    if (choice === 'save') {
+      await finishWithQuestions(partial, mode, count, instructions);
+    } else if (choice === 'retry') {
+      await run(mode, { failedBatchIndex: err.failedBatchIndex, partialQuestions: partial });
     }
   }
 

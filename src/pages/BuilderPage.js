@@ -7,8 +7,9 @@
 //             paste the JSON back. Same validation pipeline either way.
 
 import { GENERATION_MODEL_DEFAULT } from '../config.js';
-import { buildPromptText, generateQuestions } from '../ai/generation.js';
+import { buildPromptText } from '../ai/generation.js';
 import { extractAndRepairJSON, normalizeQuestions, shuffleAnswerPositions } from '../ai/json-repair.js';
+import { planBatches, runGenerationBatches, topUpShortfall } from '../ai/batchGeneration.js';
 import { BUILT_IN_PRESETS } from '../ai/presets.js';
 import {
   classifyFile, readAsDataURL, compressImage, extractDocxText, extractPptxText,
@@ -16,7 +17,7 @@ import {
 } from '../ai/extract-files.js';
 import { formatBytes } from '../engine/compress.js';
 import { openModal } from '../ui/modal.js';
-import { promptModal, confirmModal, selectModal, classFormModal } from '../ui/dialogs.js';
+import { promptModal, confirmModal, selectModal, classFormModal, choiceModal } from '../ui/dialogs.js';
 import { saveNewDeckWithClass, once } from './saveNewDeck.js';
 import { showToast } from '../ui/toast.js';
 
@@ -32,6 +33,7 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
   let selectedPresetId = null;
   let generated = [];     // normalized questions ready to save
   let busy = false;
+  let abortController = null; // lets Cancel stop an in-flight batched generation
 
   async function render() {
     const settings = await repos.settings.get();
@@ -112,6 +114,8 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
         <button class="btn-primary" id="b-generate" style="width:100%;margin-top:var(--space-4)">
           ✨ Generate questions
         </button>
+        <button class="btn-ghost" id="b-cancel" type="button"
+                style="width:100%;margin-top:var(--space-2);display:none">Cancel</button>
         <p id="b-status" class="gen-status" role="status"></p>
 
         <div id="b-preview"></div>
@@ -198,9 +202,11 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
     }
   }
 
-  // Turn notes+files+urls into API content parts + storable source entries.
-  async function buildParts({ notes, instructions, count, deckName }) {
-    const parts = [];
+  // Turn notes+files+urls into API content parts (minus the per-batch
+  // prompt text, which varies by batch — see promptParams) + storable
+  // source entries.
+  async function buildParts({ notes, instructions, deckName }) {
+    const baseParts = [];
     const prepared = [];
     let extractedText = '';
 
@@ -209,12 +215,12 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
         setStatus(`Compressing ${f.file.name}…`);
         const { data, mediaType } = await compressImage(f.dataUrl, (p) =>
           setStatus(`Compressing ${f.file.name}… ${formatBytes(p.bytes)}`));
-        parts.push({ type: 'image', source: { type: 'base64', media_type: mediaType, data } });
+        baseParts.push({ type: 'image', source: { type: 'base64', media_type: mediaType, data } });
         prepared.push({ name: f.file.name, kind: 'image', mediaType, data, sizeBytes: f.file.size });
       } else if (f.kind === 'pdf') {
         const data = f.dataUrl.split(',')[1];
         if (f.file.size > 30 * 1024 * 1024) showToast(`${f.file.name} is over 30 MB — Claude may reject it`);
-        parts.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } });
+        baseParts.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data } });
         prepared.push({ name: f.file.name, kind: 'pdf', mediaType: 'application/pdf', data, sizeBytes: f.file.size });
       } else {
         // DOCX/PPTX → client-side text extraction (lazy-loaded parsers).
@@ -234,16 +240,19 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
     }
     for (const u of urls) prepared.push({ kind: 'url', url: u });
 
-    const prompt = buildPromptText({
-      deckName, count, instructions,
-      notesText: (notes + extractedText).trim(),
-      urls,
-    });
-    parts.push({ type: 'text', text: prompt });
-    return { parts, prepared, prompt };
+    const promptParams = { deckName, instructions, notesText: (notes + extractedText).trim(), urls };
+    return { baseParts, prepared, promptParams };
   }
 
   // ── Generate (primary path) ──────────────────────────────────────────────
+  // Large requests are split into sequential batches of BATCH_SIZE
+  // questions (see batchGeneration.js) — a single big call risks the
+  // output-token truncation documented in generation.js.
+  function toggleCancelButton(show) {
+    const btn = g('b-cancel');
+    if (btn) btn.style.display = show ? '' : 'none';
+  }
+
   async function generate() {
     if (busy) return;
     const settings = await repos.settings.get();
@@ -256,21 +265,89 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
 
     busy = true;
     g('b-generate').disabled = true;
+    abortController = new AbortController();
+    toggleCancelButton(true);
     try {
-      const { parts, prepared } = await buildParts(inputs);
-      setStatus('Calling Claude…');
-      const raw = await generateQuestions({
+      const { baseParts, prepared, promptParams } = await buildParts(inputs);
+      const ctx = {
         apiKey: settings.anthropicApiKey,
         model: settings.model || GENERATION_MODEL_DEFAULT,
-        contentParts: parts,
         hasUrls: urls.length > 0,
+        baseParts, promptParams,
         onStatus: setStatus,
-      });
-      finishGeneration(raw, inputs, prepared);
+        signal: abortController.signal,
+      };
+      let questions;
+      try {
+        questions = await runGenerationBatches({
+          ...ctx,
+          batchSizes: planBatches(inputs.count),
+          onProgress: ({ from, to, totalBatches }) => setStatus(
+            totalBatches > 1 ? `Writing questions ${from}-${to} of ${inputs.count}…` : 'Calling Claude…'
+          ),
+        });
+      } catch (err) {
+        if (err.isCancelled) { setStatus('Cancelled.'); return; }
+        await handleBatchFailure(err, inputs, prepared, ctx);
+        return;
+      }
+      await finishBatchedGeneration(questions, inputs, prepared, ctx);
     } catch (err) {
       setStatus('❌ ' + err.message, true);
     } finally {
       busy = false;
+      toggleCancelButton(false);
+      const btn = g('b-generate');
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // A batch failed after its own retries (bad key, exhausted JSON retries,
+  // network). Earlier batches' questions are never thrown away — offer to
+  // save them as-is or retry just the failed batch.
+  async function handleBatchFailure(err, inputs, prepared, ctx) {
+    const partial = err.partialQuestions || [];
+    if (!partial.length) {
+      setStatus('❌ ' + err.message, true);
+      return;
+    }
+    const choices = [{ value: 'save', label: `Save the ${partial.length} we have` }];
+    if (err.failedBatchIndex != null) choices.push({ value: 'retry', label: 'Retry the failed batch' });
+    const choice = await choiceModal({
+      title: 'Generation ran into trouble',
+      bodyText: `${partial.length} of ${inputs.count} questions were generated before this happened: ${err.message}`,
+      choices,
+    });
+    if (choice === 'save') {
+      await finishBatchedGeneration(partial, inputs, prepared, ctx);
+    } else if (choice === 'retry') {
+      await retryFailedBatch(err, inputs, prepared, ctx);
+    }
+  }
+
+  async function retryFailedBatch(err, inputs, prepared, ctx) {
+    busy = true;
+    g('b-generate').disabled = true;
+    abortController = new AbortController();
+    toggleCancelButton(true);
+    const resumeCtx = { ...ctx, signal: abortController.signal };
+    try {
+      const questions = await runGenerationBatches({
+        ...resumeCtx,
+        batchSizes: planBatches(inputs.count),
+        startIndex: err.failedBatchIndex,
+        existingQuestions: err.partialQuestions,
+        onProgress: ({ from, to, totalBatches }) => setStatus(
+          totalBatches > 1 ? `Writing questions ${from}-${to} of ${inputs.count}…` : 'Calling Claude…'
+        ),
+      });
+      await finishBatchedGeneration(questions, inputs, prepared, resumeCtx);
+    } catch (err2) {
+      if (err2.isCancelled) setStatus('Cancelled.');
+      else await handleBatchFailure(err2, inputs, prepared, resumeCtx);
+    } finally {
+      busy = false;
+      toggleCancelButton(false);
       const btn = g('b-generate');
       if (btn) btn.disabled = false;
     }
@@ -278,13 +355,68 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
 
   let lastPrepared = [];
   let lastInputs = null;
+  let lastCtx = null; // kept so "generate the missing ones" can top up later
 
-  function finishGeneration(rawQuestions, inputs, prepared) {
+  // All batches ran (or the user chose to save a partial result). If the
+  // merged, deduped count is still short of what was requested, try ONE
+  // top-up call before giving up — see batchGeneration.js's topUpShortfall.
+  async function finishBatchedGeneration(questions, inputs, prepared, ctx) {
+    if (questions.length === 0) return setStatus('No valid questions came back — try again.', true);
+
+    let finalQuestions = questions;
+    if (finalQuestions.length < inputs.count) {
+      setStatus(`Topping up ${inputs.count - finalQuestions.length} more question(s)…`);
+      try {
+        finalQuestions = await topUpShortfall({
+          ...ctx, existingQuestions: finalQuestions, shortfall: inputs.count - finalQuestions.length,
+        });
+      } catch {
+        // Top-up failed — keep what we have; the shortfall banner below
+        // still offers a manual "generate the missing ones" retry.
+      }
+    }
+
+    generated = finalQuestions;
+    lastPrepared = prepared;
+    lastInputs = inputs;
+    lastCtx = ctx;
+    setStatus(finalQuestions.length < inputs.count
+      ? `⚠ Got ${finalQuestions.length} of ${inputs.count} requested.`
+      : `✓ ${finalQuestions.length} questions ready — review below, then save.`,
+      finalQuestions.length < inputs.count);
+    renderPreview();
+    g('b-preview')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  // "Generate the missing N" button in the preview, for a shortfall that
+  // survived (or appeared after) the automatic top-up.
+  async function generateMissing() {
+    if (!lastCtx || !lastInputs) return;
+    const shortfall = lastInputs.count - generated.length;
+    if (shortfall <= 0) return;
+    setStatus(`Generating ${shortfall} more question(s)…`);
+    try {
+      generated = await topUpShortfall({ ...lastCtx, existingQuestions: generated, shortfall });
+      setStatus(generated.length >= lastInputs.count
+        ? `✓ ${generated.length} questions ready — review below, then save.`
+        : `⚠ Got ${generated.length} of ${lastInputs.count} requested.`,
+        generated.length < lastInputs.count);
+      renderPreview();
+    } catch (err) {
+      showToast('⚠ ' + (err?.message || 'Could not generate more — try again.'));
+    }
+  }
+
+  // The claude.ai copy-prompt/paste-JSON fallback: no batching (the user's
+  // claude.ai session handles the full response itself), so this keeps the
+  // old plain normalize+shuffle behavior with no shortfall tracking.
+  function finishImportedQuestions(rawQuestions) {
     const valid = normalizeQuestions(rawQuestions).map((q) => shuffleAnswerPositions(q));
     if (valid.length === 0) return setStatus('No valid questions came back — try again.', true);
     generated = valid;
-    lastPrepared = prepared;
-    lastInputs = inputs;
+    lastPrepared = [];
+    lastInputs = null;
+    lastCtx = null;
     setStatus(`✓ ${valid.length} questions ready — review below, then save.`);
     renderPreview();
     g('b-preview')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -296,8 +428,14 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
     if (!el) return;
     if (!generated.length) { el.innerHTML = ''; return; }
     const letters = ['A', 'B', 'C', 'D'];
+    const shortfall = lastInputs ? lastInputs.count - generated.length : 0;
     el.innerHTML = `
       <h3 style="margin-top:var(--space-6)">Preview — ${generated.length} questions</h3>
+      ${shortfall > 0 ? `
+        <p class="gen-status error">⚠ Got ${generated.length} of ${lastInputs.count} requested.</p>
+        <button class="btn-ghost" id="b-topup" type="button" style="margin-bottom:var(--space-3)">
+          Generate the ${shortfall} missing
+        </button>` : ''}
       <div class="preview-list">
         ${generated.map((q, i) => `
           <div class="preview-q">
@@ -316,6 +454,7 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
         💾 Save ${targetDeckId ? 'into deck' : 'deck'}
       </button>`;
     el.querySelector('#b-save').onclick = () => guardedSave();
+    el.querySelector('#b-topup')?.addEventListener('click', () => void generateMissing());
   }
 
   async function saveDeck() {
@@ -452,8 +591,7 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
     if (!raw) { el.textContent = 'Paste the JSON reply first.'; return; }
     const parsed = extractAndRepairJSON(raw);
     if (!parsed) { el.textContent = 'Could not find a question array in that text.'; return; }
-    const inputs = collectInputs();
-    finishGeneration(parsed, inputs, []); // claude.ai path: files stayed there, nothing to store
+    finishImportedQuestions(parsed); // claude.ai path: files stayed there, nothing to store
     el.textContent = `✓ imported`;
   }
 
@@ -536,6 +674,7 @@ export function renderBuilderPage(outlet, { repos, sources, params }) {
 
     g('key-chip').onclick = () => openKeyModal();
     g('b-generate').onclick = () => generate();
+    g('b-cancel').onclick = () => abortController?.abort();
     g('b-copy-prompt').onclick = () => copyPrompt();
     g('b-import').onclick = () => importJson();
     g('b-save-preset').onclick = () => saveCustomPreset();

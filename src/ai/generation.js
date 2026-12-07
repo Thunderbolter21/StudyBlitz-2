@@ -7,8 +7,17 @@
 // anthropic-dangerous-direct-browser-access header. The model name comes
 // from ONE place (config.js), overridable in settings.
 
-import { GENERATION_MODEL_DEFAULT } from '../config.js';
+import {
+  GENERATION_MODEL_DEFAULT, TOKENS_PER_QUESTION, OUTPUT_OVERHEAD_TOKENS, MAX_OUTPUT_TOKENS_CEILING,
+} from '../config.js';
 import { extractAndRepairJSON } from './json-repair.js';
+
+// How many output tokens to request for a batch of `n` questions. See
+// config.js for where TOKENS_PER_QUESTION came from (measured from a real
+// truncated response, not guessed).
+export function computeMaxTokensForBatch(n) {
+  return Math.min(MAX_OUTPUT_TOKENS_CEILING, n * TOKENS_PER_QUESTION + OUTPUT_OVERHEAD_TOKENS);
+}
 
 export const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -31,7 +40,9 @@ export function parseApiError(status, responseText) {
 
 // ── Retry layer 1: network + 529 overload backoff (v1: fetchWithRetry) ──────
 // Overloaded → wait attempt*8s and retry; network blips → 5s; clean API
-// errors (bad key, rate limit) throw immediately with a friendly message.
+// errors (bad key, rate limit) throw immediately with a friendly message;
+// a cancelled request (user clicked Cancel) also throws immediately —
+// retrying it would ignore the user's click.
 export async function fetchWithRetry(url, options, onRetryStatus, maxRetries = 3, sleep = defaultSleep) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -50,6 +61,7 @@ export async function fetchWithRetry(url, options, onRetryStatus, maxRetries = 3
       apiError.isApiError = true;
       throw apiError;
     } catch (err) {
+      if (err.name === 'AbortError') throw err; // cancelled — don't retry
       if (err.isApiError) throw err; // clean API error — don't retry
       lastErr = err;
       if (attempt < maxRetries) await sleep(5000);
@@ -59,7 +71,14 @@ export async function fetchWithRetry(url, options, onRetryStatus, maxRetries = 3
 }
 
 // ── Retry layer 2: whole-call retry on unparseable JSON (v1: generateWithRetry)
-export async function generateWithRetry({ apiKey, requestBody, extraHeaders = {}, onStatus, maxAttempts = 3, sleep = defaultSleep }) {
+// A truncated response (stop_reason "max_tokens") is NEVER treated as a
+// success, even when jsonrepair managed to salvage some complete questions
+// from it — that's exactly how a 40-question request used to silently come
+// back as 12 with a checkmark. Retrying the identical request would just
+// truncate at the same point again, so this throws immediately with the
+// salvaged questions attached; the caller (batchGeneration.js) decides
+// whether to retry at a smaller batch size.
+export async function generateWithRetry({ apiKey, requestBody, extraHeaders = {}, onStatus, maxAttempts = 3, sleep = defaultSleep, signal }) {
   let lastError = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -75,6 +94,7 @@ export async function generateWithRetry({ apiKey, requestBody, extraHeaders = {}
             ...extraHeaders,
           },
           body: JSON.stringify(requestBody),
+          signal,
         },
         onStatus,
         3,
@@ -86,9 +106,19 @@ export async function generateWithRetry({ apiKey, requestBody, extraHeaders = {}
         .map((c) => c.text)
         .join('');
       const questions = extractAndRepairJSON(rawText);
+
+      if (data.stop_reason === 'max_tokens') {
+        const truncatedError = new Error('Response was cut off before finishing (max_tokens)');
+        truncatedError.isTruncated = true;
+        truncatedError.usage = data.usage;
+        truncatedError.parsedQuestions = questions || [];
+        throw truncatedError;
+      }
       if (questions && questions.length > 0) return questions;
       lastError = new Error('No valid questions in the response');
     } catch (err) {
+      if (err.name === 'AbortError') { err.isCancelled = true; throw err; }
+      if (err.isTruncated) throw err; // don't waste attempts retrying identical params
       if (err.isApiError && !err.message.includes('busy')) throw err; // hopeless — bad key etc.
       lastError = err;
     }
@@ -202,7 +232,8 @@ BAD MC — correct answer is obviously longer and more detailed than the distrac
 </examples>
 
 <thinking>
-Before writing questions:
+Reason through the following SILENTLY — do not write any of this
+reasoning into your response; your output must start directly with [
 1. List the 4–6 main topics in the study material
 2. Decide how many questions per topic to reach exactly ${count} total
 3. For each question: commit to a random correct-answer position BEFORE writing any options, then write all four options at roughly equal length
@@ -241,11 +272,14 @@ CRITICAL RULES:
 // ── One call to Claude ──────────────────────────────────────────────────────
 // contentParts: already-built API content blocks (images/documents/text).
 // When URLs are present we enable the server-side web-fetch tool so Claude
-// reads the pages itself (the browser can't — CORS).
-export function generateQuestions({ apiKey, model, contentParts, hasUrls = false, onStatus, sleep }) {
+// reads the pages itself (the browser can't — CORS). `maxTokens` is required
+// — callers compute it with computeMaxTokensForBatch() for the batch size
+// they're actually requesting, so the cap scales with the ask instead of
+// being a flat guess.
+export function generateQuestions({ apiKey, model, contentParts, hasUrls = false, maxTokens, onStatus, sleep, signal }) {
   const requestBody = {
     model: model || GENERATION_MODEL_DEFAULT,
-    max_tokens: 8192,
+    max_tokens: maxTokens,
     system: SYSTEM_PROMPT,
     messages: [{ role: 'user', content: contentParts }],
     ...(hasUrls
@@ -253,5 +287,5 @@ export function generateQuestions({ apiKey, model, contentParts, hasUrls = false
       : {}),
   };
   const extraHeaders = hasUrls ? { 'anthropic-beta': 'web-fetch-2025-09-10' } : {};
-  return generateWithRetry({ apiKey, requestBody, extraHeaders, onStatus, sleep });
+  return generateWithRetry({ apiKey, requestBody, extraHeaders, onStatus, sleep, signal });
 }

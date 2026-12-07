@@ -109,6 +109,26 @@ export function selectModal({ title, label = 'Choose', options, submitLabel = 'M
   });
 }
 
+// Offer several labeled actions (more than a yes/no). Resolves the chosen
+// `value` or null when dismissed without choosing. choices: [{value, label}].
+// The last choice renders as the primary button.
+export function choiceModal({ title, bodyText, choices }) {
+  return new Promise((resolve) => {
+    const body = document.createElement('div');
+    body.innerHTML = `
+      <p>${esc(bodyText)}</p>
+      <div style="display:flex;gap:var(--space-2);justify-content:flex-end;flex-wrap:wrap">
+        ${choices.map((c, i) => `
+          <button type="button" class="${i === choices.length - 1 ? 'btn-primary' : 'btn-ghost'}"
+                  data-choice="${esc(c.value)}">${esc(c.label)}</button>`).join('')}
+      </div>`;
+    const close = openModal({ title, body, onClose: () => resolve(null) });
+    for (const btn of body.querySelectorAll('[data-choice]')) {
+      btn.onclick = () => { resolve(btn.dataset.choice); close(); };
+    }
+  });
+}
+
 const CLASS_COLORS = [
   'var(--class-1)', 'var(--class-2)', 'var(--class-3)', 'var(--class-4)',
   'var(--class-5)', 'var(--class-6)', 'var(--class-7)', 'var(--class-8)',
